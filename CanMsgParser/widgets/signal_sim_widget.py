@@ -843,6 +843,11 @@ class SignalSimWidget(QWidget):
             rd["grp_item"].setExpanded(True)
         self._refresh_group_summaries()
         self._refresh_sel_list()
+        # 组正在发送时，把更新后的 keys 与取值同步给发送线程，否则新信号
+        # 虽显示「发送中」，其取值会被旧的 keys 白名单过滤掉而不生效
+        self._resync_group_to_worker(
+            {self._row_data[k]["frame_id"] for k in keys if k in self._row_data}
+        )
         # 新增信号不改变发送状态（未开始发送），但确保按钮与实际状态一致
         self._refresh_send_button()
 
@@ -928,10 +933,12 @@ class SignalSimWidget(QWidget):
             self._value_table.takeTopLevelItem(idx)
 
     def _remove_rows(self, keys: set):
+        affected = set()   # 受影响报文 ID，用于末尾同步发送线程的组定义
         for key in keys:
             rd = self._row_data.pop(key, None)
             if rd is None:
                 continue
+            affected.add(rd["frame_id"])
             grp = self._groups.get(rd["frame_id"])
             if grp is not None and key in grp["keys"]:
                 grp["keys"].remove(key)
@@ -949,6 +956,8 @@ class SignalSimWidget(QWidget):
             if not any(k in self._sel_signals for k in self._groups[fid]["keys"]):
                 self._destroy_group(fid)
         self._refresh_group_summaries()
+        # 组仍在发送时同步 keys，避免已移除的信号继续按快照里的旧值发出
+        self._resync_group_to_worker(affected)
         # 移除信号可能删掉正在发送的报文组，需按实际状态刷新顶部按钮
         self._refresh_send_button()
 
@@ -1606,6 +1615,34 @@ class SignalSimWidget(QWidget):
         snap = self._collect_values(mark_errors=mark_errors)
         self._last_values = snap
         self._worker.set_values(snap)
+
+    def _resync_group_to_worker(self, frame_ids):
+        """把变化后的组定义（keys）与最新值快照推给发送线程。
+
+        为什么必须做：UI 侧的 grp["keys"] 与发送线程 _groups[fid]["keys"] 是
+        两份独立数据。运行中增删组内信号若只改 UI，发送线程仍按旧 keys 过滤
+        值快照，会出现两种错位：
+        - 新增的信号即使显示「发送中」，其取值也会被 keys 白名单过滤掉，实际
+          按 _encode_sim_frame 的默认值编码 —— 表现为「改它的取值帧内容不变，
+          必须把报文组停发再启动才生效」；
+        - 已移除的信号则继续按上次快照里的旧值发出。
+
+        frame_ids 为本次受影响的报文 ID 集合；只处理正在发送的组，未发送的组
+        由 _start_group 在启动时重新读取 grp["keys"]，无需在此同步。
+        """
+        if self._worker is None:
+            return
+        targets = [
+            fid for fid in frame_ids
+            if (self._groups.get(fid) or {}).get("sending")
+        ]
+        if not targets:
+            return
+        # 新行的取值需先进快照，否则即便 keys 已包含它也只能按默认值编码
+        self._sync_values_to_worker()
+        for fid in targets:
+            grp = self._groups[fid]
+            self._worker.set_group(fid, grp["keys"], grp["cycle"], True)
 
     @staticmethod
     def _signal_range(sig) -> tuple[int, int]:
