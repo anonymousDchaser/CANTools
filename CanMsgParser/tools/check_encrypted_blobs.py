@@ -108,29 +108,38 @@ def scan_rev(rev: str, git_exe: str, toplevel: str):
     return checked, bad
 
 
-def scan_worktree(toplevel: str):
-    skip = {".git", "build", "dist", "__pycache__", ".workbuddy", ".pytest_cache",
-            "node_modules", ".release", ".venv", "venv"}
+def list_submit_paths(git_exe: str, toplevel: str) -> list:
+    """列出「会进入提交」的文件：已跟踪 + 未跟踪但未被 .gitignore 忽略。
+
+    为什么不用 os.walk 遍历整棵树（2026-12-01 实测踩坑）：那样会把 build/、
+    dist/、.build_trash/ 等构建产物一并纳入。其中 tzdata 的 zoneinfo 文件是
+    【无扩展名二进制】（魔数 TZif2），被当成文本校验后一次性刷出 571 条密文
+    假阳性 —— 检查工具一旦天天误报就形同失效（真有问题时反而没人信）。
+    推送的永远是 git 眼里的文件，检查范围就该与它一致。
+    """
+    raw = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+              git_exe, toplevel, binary=True)
+    return [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
+
+
+def scan_worktree(git_exe: str, toplevel: str):
     checked = 0
     bad = []
-    for root, dirs, files in os.walk(toplevel):
-        dirs[:] = [d for d in dirs if d not in skip]
-        for name in files:
-            if not is_text_path(name):
-                continue
-            full = os.path.join(root, name)
-            checked += 1
-            try:
-                with open(full, "rb") as fh:
-                    data = fh.read()
-            except OSError as exc:
-                bad.append((os.path.relpath(full, toplevel), -1, "", f"读取失败 {exc}"))
-                continue
-            try:
-                data.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                bad.append((os.path.relpath(full, toplevel), len(data), data[:12].hex(),
-                            str(exc)[:70]))
+    for rel in list_submit_paths(git_exe, toplevel):
+        if not is_text_path(rel):
+            continue
+        full = os.path.join(toplevel, rel)
+        checked += 1
+        try:
+            with open(full, "rb") as fh:
+                data = fh.read()
+        except OSError as exc:
+            bad.append((rel, -1, "", f"读取失败 {exc}"))
+            continue
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            bad.append((rel, len(data), data[:12].hex(), str(exc)[:70]))
     return checked, bad
 
 
@@ -144,8 +153,8 @@ def main() -> int:
     toplevel = git(["rev-parse", "--show-toplevel"], git_exe, PROJECT).strip()
 
     if args.worktree:
-        checked, bad = scan_worktree(toplevel)
-        scope = "工作区"
+        checked, bad = scan_worktree(git_exe, toplevel)
+        scope = "工作区（git 跟踪 + 未忽略的新文件）"
     else:
         checked, bad = scan_rev(args.rev, git_exe, toplevel)
         scope = f"提交 {args.rev}"
