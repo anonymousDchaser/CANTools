@@ -86,6 +86,7 @@ def test_columns_and_default_content(monkeypatch, tmp_path):
         headers = [w._table.horizontalHeaderItem(i).text() for i in range(w._table.columnCount())]
         assert headers[:2] == ["使能", "类型"]
         assert "服务名称" in headers and "次数" in headers and "结果" in headers
+        assert "附加数据" in headers and "备注" not in headers
         # 首次使用应有可跑的默认流程，且分组列表已选中
         assert len(w._config.groups) >= 1
         assert w._group_list.count() == len(w._config.groups)

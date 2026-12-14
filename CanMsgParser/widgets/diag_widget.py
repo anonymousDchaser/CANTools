@@ -314,6 +314,7 @@ class _StepDialog(QDialog):
         form.addRow("属性：", self._attr)
 
         self._remark = QLineEdit(step.remark)
+        self._remark.setToolTip("表格不再单列显示；鼠标悬停该行「属性」列可查看")
         form.addRow("备注：", self._remark)
 
         # ── 种子和密钥 ──
@@ -743,9 +744,10 @@ class DiagWidget(QWidget):
         for i, (_name, width) in enumerate(COLUMNS):
             self._table.setColumnWidth(i, dp(width))
         for i, (_name, _w) in enumerate(COLUMNS):
-            # 只让「服务名称」吸收多余宽度：它是每行最需要看清的列
+            # 「服务名称」与「附加数据」平分剩余宽度：前者用于识别步骤，
+            # 后者要能放下整段请求体（长 payload 靠悬浮提示看全文）。
             mode = (QHeaderView.ResizeMode.Stretch
-                    if _name == "服务名称"
+                    if _name in ("服务名称", "附加数据")
                     else QHeaderView.ResizeMode.Interactive)
             head.setSectionResizeMode(i, mode)
         rv.addWidget(self._table, 1)
@@ -938,6 +940,8 @@ class DiagWidget(QWidget):
                 it.setToolTip(tip)
             return it
 
+        pay = s.payload_text()
+
         chk = QTableWidgetItem()
         chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
                      | Qt.ItemFlag.ItemIsSelectable)
@@ -950,10 +954,12 @@ class DiagWidget(QWidget):
         self._table.setItem(row, 3, cell(s.func_id or "—", tip=s.func_id))
         self._table.setItem(row, 4, cell(s.addr_label()))
         self._table.setItem(row, 5, cell(s.sid_text(), tip=s.summary()))
-        self._table.setItem(row, 6, cell(s.rsid_text()))
-        self._table.setItem(row, 7, cell(s.delay_ms))
-        self._table.setItem(row, 8, cell(s.attr or ""))
-        self._table.setItem(row, 9, cell(s.remark or "", tip=s.remark))
+        self._table.setItem(row, 6, cell(pay, tip=pay))
+        self._table.setItem(row, 7, cell(s.rsid_text()))
+        self._table.setItem(row, 8, cell(s.delay_ms))
+        # 备注不再单列，挂到「属性」列悬浮提示上，信息不丢
+        self._table.setItem(row, 9, cell(s.attr or "",
+                                         tip=("备注：" + s.remark) if s.remark else ""))
         self._table.setItem(row, 10, cell(s.run_count))
         # 结果列由运行过程填写；重建时清空
         self._table.setItem(row, 11, cell("", _C_MUTED))

@@ -217,6 +217,15 @@ class DiagStep:
         r = self.expected_response_sid()
         return "自动" if r is None else f"0x{r:02X}"
 
+    def payload_text(self) -> str:
+        """附加数据列的展示文本：十六进制加空格，空值给占位符。"""
+        if not self.payload:
+            return "—"
+        try:
+            return format_hex(parse_hex(self.payload))
+        except ValueError:
+            return self.payload
+
     def summary(self) -> str:
         """一句话描述请求内容，用于日志/提示。"""
         if self.kind == KIND_SEEDKEY:
