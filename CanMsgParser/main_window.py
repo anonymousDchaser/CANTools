@@ -28,6 +28,7 @@ from widgets.bit_layout_view import BitLayoutView
 from widgets.realtime_monitor_widget import RealtimeMonitorWidget
 from widgets.signal_sim_widget import SignalSimWidget
 from widgets.replay_widget import ReplayWidget
+from widgets.diag_widget import DiagWidget
 from widgets.del_key_filter import DelKeyFilter
 from widgets.drag_reorder_list import DragReorderListWidget
 from core.can_connection import CanConnectionManager
@@ -671,12 +672,17 @@ class MainWindow(QMainWindow):
         self._bit_layout = BitLayoutView()
         self._tabs.addTab(self._bit_layout, "位图查看器")
 
+        # ─── Tab 9: 诊断功能（UDS 自动诊断流程 / 流程分组 / 种子密钥）───
+        self._diag_widget = DiagWidget()
+        self._tabs.addTab(self._diag_widget, "诊断功能")
+
         # 共享连接管理器注入三页（模拟上报/实时监控/实时报文）+ 连接状态页
         self._conn_widget.set_connection_manager(self._conn_manager)
         self._sim_widget.set_connection_manager(self._conn_manager)
         self._monitor_widget.set_connection_manager(self._conn_manager)
         self._realtime_msg_widget.set_connection_manager(self._conn_manager)
         self._replay_widget.set_connection_manager(self._conn_manager)
+        self._diag_widget.set_connection_manager(self._conn_manager)
         # 拖到回放页的 .blf/.asc 同时作为待分析报文载入分析页
         # （.log/.csv 分析页不支持，只在回放页使用）
         self._replay_widget.file_dropped.connect(self._load_log_file)
@@ -1134,6 +1140,7 @@ class MainWindow(QMainWindow):
         self._sim_widget.set_connection(interface_type, channel, bitrate)
         self._realtime_msg_widget.set_connection(interface_type, channel, bitrate)
         self._replay_widget.set_connection(interface_type, channel, bitrate)
+        self._diag_widget.set_connection(interface_type, channel, bitrate)
         if not connected:
             # 停止三页的收/发，避免共享总线被关闭时仍有线程在用
             try:
@@ -1150,6 +1157,10 @@ class MainWindow(QMainWindow):
                 pass
             try:
                 self._realtime_msg_widget.stop_capture()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._diag_widget.stop()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1425,6 +1436,11 @@ class MainWindow(QMainWindow):
             pass
         try:
             self._realtime_msg_widget.stop_capture()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._diag_widget.stop()
+            self._diag_widget.save_now()
         except Exception:  # noqa: BLE001
             pass
         try:
