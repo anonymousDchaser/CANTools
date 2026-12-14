@@ -293,14 +293,20 @@ class DiagGroup:
 
 @dataclass
 class DiagConfig:
-    """整页配置：诊断参数 + 流程分组列表。"""
+    """整页配置：诊断参数 + 流程分组列表 + 密钥算法库路径。
+
+    ``keygen_dll`` 留空表示用内置默认路径（``core.keygen_bridge.DEFAULT_DLL_PATH``）。
+    不同 ECU 厂家的种子密钥算法各不相同，这里允许指向各自的 DLL。
+    """
     params: DiagParams = field(default_factory=DiagParams)
     groups: List[DiagGroup] = field(default_factory=list)
+    keygen_dll: str = ""
 
     def to_dict(self):
         return {
             "params": self.params.to_dict(),
             "groups": [g.to_dict() for g in self.groups],
+            "keygen_dll": self.keygen_dll,
         }
 
     @classmethod
@@ -309,6 +315,7 @@ class DiagConfig:
         return cls(
             params=DiagParams.from_dict(d.get("params") or {}),
             groups=[DiagGroup.from_dict(x) for x in (d.get("groups") or [])],
+            keygen_dll=str(d.get("keygen_dll") or ""),
         )
 
     # ── 持久化 ──
@@ -377,6 +384,12 @@ class DiagSession:
     # 单次等待 0x78 挂起的最大次数，避免 ECU 一直挂起导致死等
     MAX_PENDING = 40
 
+    # NRC 0x37（requiredTimeDelayNotExpired）：ECU 明确要求「等一会儿再来」。
+    # 本车实测：10 03 之后 100 ms 就发 27 01 会被回 7F 27 37。与其让用户去猜
+    # 步骤延迟该填多少，不如拿到 0x37 就等一个周期再重发（最多 3 次）。
+    SEC_WAIT_MS = 1000
+    MAX_SEC_WAIT = 3
+
     def __init__(self, manager, params: DiagParams, log=None):
         self._mgr = manager
         self.p = params
@@ -400,6 +413,7 @@ class DiagSession:
             return self
         self._mgr.add_listener(self._on_msg)
         self._attached = True
+        self._prime()
         return self
 
     def detach(self):
@@ -461,6 +475,41 @@ class DiagSession:
                 self._q.get_nowait()
             except queue.Empty:
                 return
+
+    # ── 建链预热 ──
+
+    # 通道刚 Initialize 后头几帧可能发不出去（PEAK USB 实测：首个请求等满 P2
+    # 无应答，重发即成功；有时要两帧才通）。运行开始前先用 TesterPresent
+    # 把收发路径打通，避免用户的第 1、2 步当牺牲品。
+    PRIME_FRAMES = 3
+    PRIME_WINDOW_S = 5.0
+    PRIME_WAIT_MS = 150
+
+    def _prime(self):
+        """通道「刚建链」时补几帧 TesterPresent 预热（失败静默，不影响流程）。"""
+        try:
+            cold = self._mgr.seconds_since_open() < self.PRIME_WINDOW_S
+        except Exception:  # noqa: BLE001 — 测试替身可能没有该方法
+            cold = False
+        if not cold:
+            return
+        req, resp = self.p.phys_req_id, self.p.phys_resp_id
+        sent = 0
+        answered_at = 0
+        for i in range(self.PRIME_FRAMES):
+            try:
+                self.send_payload(req, resp, b"\x3e\x00")
+            except Exception:  # noqa: BLE001 — 预热失败不该挡住流程
+                break
+            sent += 1
+            if self._wait(resp, self.PRIME_WAIT_MS) is not None:
+                answered_at = i + 1
+                break
+        self._drain()
+        if sent:
+            tail = (f"，第 {answered_at} 帧起有应答" if answered_at
+                    else "，尚未收到应答（后续每步仍会自动重发一次）")
+            self._log(f"[预热] 通道刚建链，已发 {sent} 帧 TesterPresent 打通收发{tail}")
 
     # ── ISO-TP 发送 ──
 
@@ -553,28 +602,45 @@ class DiagSession:
 
         返回 (resp_bytes, error, elapsed_ms)。
 
-        **首帧容错**：会话内第一个请求只要没拿到应答（纯超时、连续帧超时、
-        甚至发送阶段就抛错），就自动重发一次。原因见 ``_first_req_done``：
-        PEAK 等硬件在通道刚 Initialize 后第一帧可能发不出去，表现为「第一次
-        运行整条流程失败、再点一次就正常」。第二个及以后的请求不重试（那些
-        失败是真实故障，重试只会掩盖问题）；27 02 送密钥也不重试，避免被判
-        序列错误。
+        **无应答自动重发**：任何一步只要没拿到应答（纯超时、连续帧超时、甚至
+        发送阶段就抛错），自动重发一次。原因有两个，都在实车上复现过：
+
+        1. PEAK 等适配器在通道刚 Initialize 后头几帧可能发不出去，表现为
+           「第一次运行失败、再点一次就正常」；
+        2. 多帧接收时流控帧偶发丢失，ECU 就此不再发连续帧——重发请求即可重来。
+
+        只在「完全没拿到应答」时重发：拿到否定应答（NRC）不重发，那是有意义的
+        结果；``27 02`` 送密钥也不重发，重发会被 ECU 判序列错误。
+
+        **NRC 0x37 自动等待**：ECU 回「requiredTimeDelayNotExpired」时，等
+        ``SEC_WAIT_MS`` 再发（最多 ``MAX_SEC_WAIT`` 次）。这样步骤延迟不必靠猜。
         """
         timeout = int(timeout_ms or self.p.p2_ms)
         first = not self._first_req_done
         self._first_req_done = True
-        allow_retry = first and not self._is_send_key(payload)
+        allow_retry = not self._is_send_key(payload)
         t0 = time.monotonic()
         try:
             resp, err = self._request_once(req_id, resp_id, payload, timeout)
         except DiagError as e:
             if not allow_retry:
                 raise
-            self._log(f"[提示] 首个请求发送失败（{e}），自动重试一次")
+            self._log(f"[提示] 发送失败（{e}），自动重试一次")
             resp, err = self._request_once(req_id, resp_id, payload, timeout)
         if allow_retry and resp is None:
-            self._log("[提示] 首个请求未拿到应答"
-                      f"（{err or '超时'}；通道刚建链时首帧易丢失），自动重发一次")
+            why = err or "超时"
+            extra = "建链后头几帧易丢失" if first else "可能是流控帧/请求帧偶发丢失"
+            self._log(f"[提示] 本步未拿到应答（{why}；{extra}），自动重发一次")
+            resp, err = self._request_once(req_id, resp_id, payload, timeout)
+
+        # NRC 0x37：ECU 说「延时未到」，等一轮再发，最多 MAX_SEC_WAIT 次
+        waits = 0
+        while (resp is not None and len(resp) >= 3 and resp[0] == 0x7F
+               and resp[2] == 0x37 and waits < self.MAX_SEC_WAIT):
+            waits += 1
+            self._log(f"[提示] ECU 返回 NRC 0x37（安全访问延时未到），"
+                      f"等待 {self.SEC_WAIT_MS} ms 后重试（{waits}/{self.MAX_SEC_WAIT}）")
+            time.sleep(self.SEC_WAIT_MS / 1000.0)
             resp, err = self._request_once(req_id, resp_id, payload, timeout)
         return resp, err, (time.monotonic() - t0) * 1000
 

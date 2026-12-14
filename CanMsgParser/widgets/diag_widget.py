@@ -35,7 +35,7 @@ from PyQt6.QtWidgets import (
     QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from core.keygen_bridge import KeyGenError, get_service
+from core.keygen_bridge import KeyGenError, dll_path, get_service
 from core.uds_diag import (
     ADDR_FUNCTIONAL, ADDR_LABELS, ADDR_PHYSICAL, KIND_EXISTING, KIND_LABELS,
     KIND_NORMAL, KIND_RAW, KIND_SEEDKEY, PRESET_BY_ID, PRESET_STEPS,
@@ -175,14 +175,15 @@ class _KeyGenThread(QThread):
     done = pyqtSignal(str)
     failed = pyqtSignal(str)
 
-    def __init__(self, level: int, seed: str, parent=None):
+    def __init__(self, level: int, seed: str, parent=None, dll=None):
         super().__init__(parent)
         self._level = level
         self._seed = seed
+        self._dll = dll
 
     def run(self):
         try:
-            key = get_service().generate(self._level, self._seed)
+            key = get_service(self._dll).generate(self._level, self._seed)
             self.done.emit(key)
         except KeyGenError as e:
             self.failed.emit(str(e))
@@ -457,12 +458,14 @@ class _StepDialog(QDialog):
 class _KeyGenDialog(QDialog):
     """SeedLevel 下拉 + 填 Seed + 生成 Key（走 GenerateKeyEx.dll）。"""
 
-    def __init__(self, parent=None, on_use=None):
+    def __init__(self, parent=None, on_use=None, dll: str = "", on_dll=None):
         super().__init__(parent)
         self.setWindowTitle("种子密钥生成器")
         self.setStyleSheet(_DIALOG_QSS)
-        self.setMinimumWidth(dp(520))
+        self.setMinimumWidth(dp(560))
         self._on_use = on_use          # 回调：把生成结果写回选中步骤
+        self._dll = (dll or "").strip()   # 空 = 用内置默认算法库
+        self._on_dll = on_dll          # 回调：切换算法库后交给页面持久化
         self._thread = None
         self._key = ""
 
@@ -495,6 +498,26 @@ class _KeyGenDialog(QDialog):
         self._seed = QLineEdit()
         self._seed.setPlaceholderText("十六进制，空格可分隔：DE AD BE EF")
         form.addRow("Seed：", self._seed)
+
+        # 算法库：不同 ECU 厂家的种子密钥算法不同，需要能换 DLL
+        dll_row = QHBoxLayout()
+        dll_row.setSpacing(dp(4))
+        self._dll_edit = QLineEdit(self._dll or dll_path())
+        self._dll_edit.setReadOnly(True)
+        self._dll_edit.setToolTip("当前使用的算法库（GenerateKeyEx.dll）")
+        dll_row.addWidget(self._dll_edit, 1)
+        self._dll_pick = QPushButton("浏览…")
+        self._dll_pick.setProperty("class", "compact")
+        self._dll_pick.clicked.connect(self._on_pick_dll)
+        dll_row.addWidget(self._dll_pick)
+        self._dll_def = QPushButton("默认")
+        self._dll_def.setProperty("class", "compact")
+        self._dll_def.setToolTip("恢复为内置默认算法库")
+        self._dll_def.clicked.connect(self._on_default_dll)
+        dll_row.addWidget(self._dll_def)
+        dll_wrap = QWidget()
+        dll_wrap.setLayout(dll_row)
+        form.addRow("算法库：", dll_wrap)
 
         gen_row = QHBoxLayout()
         self._gen_btn = QPushButton("生成 Key")
@@ -533,6 +556,23 @@ class _KeyGenDialog(QDialog):
         hint.setStyleSheet("color: #7a7a90; font-size: 12px;")
         root.addWidget(hint)
 
+    def _apply_dll(self, path: str):
+        self._dll = (path or "").strip()
+        self._dll_edit.setText(self._dll or dll_path())
+        if self._on_dll is not None:
+            self._on_dll(self._dll)
+
+    def _on_pick_dll(self):
+        from PyQt6.QtWidgets import QFileDialog
+        start = self._dll or dll_path()
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择密钥算法库", os.path.dirname(start) or "", "DLL 库 (*.dll)")
+        if path:
+            self._apply_dll(path)
+
+    def _on_default_dll(self):
+        self._apply_dll("")
+
     def _sync_level(self):
         custom = self._level.currentData() == -1
         try:
@@ -564,7 +604,7 @@ class _KeyGenDialog(QDialog):
             return
         level = self._current_level()
         self._set_busy(True, "生成中…（首次需启动 32 位子进程，约 3~4 秒）")
-        self._thread = _KeyGenThread(level, seed_text, self)
+        self._thread = _KeyGenThread(level, seed_text, self, dll=self._dll or None)
         self._thread.done.connect(self._on_ok)
         self._thread.failed.connect(self._on_fail)
         self._thread.start()
@@ -1225,8 +1265,25 @@ class DiagWidget(QWidget):
             self._append_log("[参数] 诊断参数已更新")
 
     def _open_keygen(self):
-        dlg = _KeyGenDialog(self, on_use=self._apply_key_to_selected)
+        dlg = _KeyGenDialog(self, on_use=self._apply_key_to_selected,
+                            dll=self._config.keygen_dll,
+                            on_dll=self._set_keygen_dll)
         dlg.exec()
+
+    def _set_keygen_dll(self, path: str):
+        """记住算法库选择（空串 = 默认），并立即失效旧的 32 位子进程。"""
+        path = (path or "").strip()
+        if path == (self._config.keygen_dll or ""):
+            return
+        self._config.keygen_dll = path
+        try:
+            from core.keygen_bridge import shutdown as _kg_shutdown
+            _kg_shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        self._schedule_save()
+        name = os.path.basename(path) if path else "（默认）"
+        self._append_log(f"[算法库] 密钥算法库已切换为：{name}")
 
     def _apply_key_to_selected(self, key: str) -> bool:
         """把生成的 Key 写进当前选中步骤（必须是种子和密钥类型）。"""
@@ -1292,6 +1349,7 @@ class DiagWidget(QWidget):
             self._manager, self._config.params, snap, self,
             loops=self._loop_spin.value(),
             stop_on_fail=self._stop_on_fail.isChecked(),
+            keygen_dll=self._config.keygen_dll,
         )
         self._worker.step_started.connect(self._on_step_started)
         self._worker.step_finished.connect(self._on_step_finished)

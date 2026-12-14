@@ -316,12 +316,28 @@ _service_lock = threading.Lock()
 
 
 def get_service(dll=None) -> KeyGenService:
-    """取进程内共享的 KeyGenService。"""
+    """取进程内共享的 KeyGenService。
+
+    ``dll`` 与当前服务不同则重建（不同厂家算法库的种子/密钥算法不一样，
+    换库必须换子进程，否则 DLL 已被加载在子进程里改不掉）。旧子进程会被关闭。
+    """
     global _service
     with _service_lock:
-        if _service is None or (dll and _service._dll != dll):
+        if _service is not None and dll and _service._dll != dll:
+            try:
+                _service.close()
+            except Exception:  # noqa: BLE001 — 关不掉也不该挡住换库
+                pass
+            _service = None
+        if _service is None:
             _service = KeyGenService(dll)
         return _service
+
+
+def current_dll() -> str:
+    """当前生效的算法库路径（服务未创建时返回默认/环境变量路径）。"""
+    with _service_lock:
+        return _service._dll if _service is not None else dll_path()
 
 
 def generate_key(level: int, seed, dll=None) -> str:

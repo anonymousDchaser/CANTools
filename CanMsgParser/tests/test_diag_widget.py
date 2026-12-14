@@ -467,3 +467,44 @@ def test_new_run_clears_previous_failure_of_same_group(monkeypatch, tmp_path):
         assert w._table.item(0, 11).text() == "通过", w._table.item(0, 11).text()
     finally:
         w.stop(); w.deleteLater(); h.close()
+
+
+# ══════════════ 密钥算法库可配置 ══════════════
+
+def test_keygen_dialog_can_switch_dll(monkeypatch, tmp_path):
+    """生成器里看得到当前算法库，切换后写进配置并记日志。"""
+    _silence_boxes(monkeypatch)
+    w = _make_widget(monkeypatch, tmp_path)
+    try:
+        dlg = dw._KeyGenDialog(w, on_use=None, dll=w._config.keygen_dll,
+                               on_dll=w._set_keygen_dll)
+        assert dlg._dll_edit.text().lower().endswith(".dll")
+        dlg._apply_dll(r"D:\VendorB\OtherKeyGen.dll")
+        assert dlg._dll_edit.text() == r"D:\VendorB\OtherKeyGen.dll"
+        assert w._config.keygen_dll == r"D:\VendorB\OtherKeyGen.dll"
+        assert "算法库" in w._log.toPlainText()
+        dlg._apply_dll("")                     # 恢复默认
+        assert w._config.keygen_dll == ""
+        assert dlg._dll_edit.text().lower().endswith(".dll")
+        dlg.deleteLater()
+    finally:
+        w.deleteLater()
+
+
+def test_run_worker_receives_keygen_dll(monkeypatch, tmp_path):
+    """运行线程拿到页面配置的算法库（而不是永远用内置默认）。"""
+    _silence_boxes(monkeypatch)
+    h = _Harness()
+    w = _make_widget(monkeypatch, tmp_path)
+    try:
+        w.set_connection_manager(h.mgr)
+        w.set_connection("virtual", CHANNEL, 500000)
+        w._config.keygen_dll = r"D:\VendorB\OtherKeyGen.dll"
+        _set_steps(w, [DiagStep(kind=KIND_NORMAL, func_id="K1", name="会话",
+                                sid=0x10, payload="03")])
+        w._on_run()
+        assert w._worker is not None
+        assert str(w._worker._keygen_dll) == r"D:\VendorB\OtherKeyGen.dll"
+        assert _wait_worker(w)
+    finally:
+        w.stop(); w.deleteLater(); h.close()

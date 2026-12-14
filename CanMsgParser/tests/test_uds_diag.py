@@ -45,6 +45,7 @@ class _VirtualEcu(threading.Thread):
         self._stop = threading.Event()
         self.req_ids = {REQ_ID, FUNC_ID}
         self.seen = []
+        self.sec_delay = 0        # >0 时 27 01 先回 NRC 0x37（延时未到）
 
     def stop(self):
         self._stop.set()
@@ -118,6 +119,9 @@ class _VirtualEcu(threading.Thread):
         if sid == 0x27:
             sub = req[1]
             if sub == 0x01:
+                if self.sec_delay > 0:          # 模拟「安全访问延时未到」
+                    self.sec_delay -= 1
+                    return bytes([0x7F, 0x27, 0x37])
                 return bytes([0x67, 0x01]) + SEED
             if sub == 0x02:
                 want = bytes(b ^ 0xFF for b in SEED)
@@ -422,8 +426,8 @@ def test_first_request_lost_is_retried_once():
         h.close()
 
 
-def test_later_request_timeout_not_retried():
-    """只对会话内第一个请求重发；后续步骤超时不再重发（避免掩盖真故障）。"""
+def test_later_request_silent_timeout_also_retried():
+    """任何一步「完全没拿到应答」都自动重发一次（流控帧/请求帧偶发丢失）。"""
     h = _Harness()
     orig = h.mgr._bus
     logs = []
@@ -433,11 +437,100 @@ def test_later_request_timeout_not_retried():
         assert ok.ok, ok.note
         h.mgr._bus = _DropFirstBus(orig)          # 第二个请求丢掉
         r = h.run(_step(sid=0x22, payload="F190"))
-        assert not r.ok
-        assert "超时" in r.note, r.note
-        assert not any("自动重发一次" in t for t in logs), logs
+        assert r.ok, r.note
+        assert any("自动重发一次" in t for t in logs), logs
     finally:
         h.mgr._bus = orig
+        h.close()
+
+
+def test_negative_response_is_not_retried():
+    """拿到否定应答（NRC）说明 ECU 明确答复过：不重发。"""
+    h = _Harness()
+    try:
+        before = len(h.ecu.seen)
+        r = h.run(_step(sid=0x22, payload="F18C"))     # 虚拟 ECU 回 7F 22 31
+        assert not r.ok and "NRC 0x31" in r.note, r.note
+        assert len(h.ecu.seen) - before == 1, h.ecu.seen[before:]
+    finally:
+        h.close()
+
+
+def test_channel_prime_sends_tester_present():
+    """通道刚建链时先发 TesterPresent 预热，避免用户的头几步当牺牲品。"""
+    logs = []
+    h = _Harness()
+    try:
+        assert h.mgr.seconds_since_open() < 5.0      # 刚建链
+        before = len(h.ecu.seen)
+        sess = DiagSession(h.mgr, h.params, log=logs.append).attach()
+        try:
+            primed = [x for x in h.ecu.seen[before:] if x[:2] == b"\x3e\x00"]
+            assert primed, h.ecu.seen[before:]
+            assert any("[预热]" in t for t in logs), logs
+        finally:
+            sess.detach()
+    finally:
+        h.close()
+
+
+def test_warm_channel_skips_prime():
+    """通道已经跑了一阵（>5s）就不再预热，别平白多发帧。"""
+    h = _Harness()
+    try:
+        h.mgr._opened_at -= 10.0        # 假装建链已 10 秒
+        before = len(h.ecu.seen)
+        sess = DiagSession(h.mgr, h.params).attach()
+        try:
+            primed = [x for x in h.ecu.seen[before:] if x[:2] == b"\x3e\x00"]
+            assert not primed, primed
+        finally:
+            sess.detach()
+    finally:
+        h.close()
+
+
+def test_config_keeps_keygen_dll():
+    """算法库路径要随配置存盘（不同厂家换库）。"""
+    cfg = DiagConfig()
+    cfg.keygen_dll = r"D:\VendorB\OtherKeyGen.dll"
+    d = cfg.to_dict()
+    assert d["keygen_dll"].endswith("OtherKeyGen.dll")
+    again = DiagConfig.from_dict(d)
+    assert again.keygen_dll.endswith("OtherKeyGen.dll")
+    # 老配置（无该键）不应报错，取空串=默认库
+    assert DiagConfig.from_dict({"groups": []}).keygen_dll == ""
+
+
+def test_nrc_37_waits_and_retries():
+    """NRC 0x37（延时未到）自动等待后重发，用户不必猜步骤延迟。"""
+    h = _Harness()
+    h.session.SEC_WAIT_MS = 30          # 测试里别真等 1 秒
+    logs = []
+    h.session._log = logs.append
+    try:
+        h.ecu.sec_delay = 2             # 前两次 27 01 回 0x37
+        r = h.run(_step(sid=0x27, payload="01", rsid=0x67))
+        assert r.ok, r.note
+        assert r.resp_hex.startswith("67 01"), r.resp_hex
+        assert sum("0x37" in t for t in logs) == 2, logs
+    finally:
+        h.close()
+
+
+def test_nrc_37_gives_up_after_limit():
+    """一直 0x37 就按失败结束，不会死等。"""
+    h = _Harness()
+    h.session.SEC_WAIT_MS = 10
+    h.session.MAX_SEC_WAIT = 2
+    try:
+        h.ecu.sec_delay = 99
+        r = h.run(_step(sid=0x27, payload="01", rsid=0x67))
+        assert not r.ok
+        assert "0x37" in r.note or "延时" in r.note, r.note
+        # 1 次首发 + 2 次等待重试
+        assert h.ecu.sec_delay == 96
+    finally:
         h.close()
 
 

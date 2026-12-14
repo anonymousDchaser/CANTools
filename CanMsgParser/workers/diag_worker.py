@@ -32,7 +32,7 @@ class DiagRunWorker(QThread):
 
     def __init__(self, manager, params, groups, parent=None,
                  loops: int = 1, stop_on_fail: bool = False,
-                 with_keygen: bool = True):
+                 with_keygen: bool = True, keygen_dll: str = ""):
         super().__init__(parent)
         self._mgr = manager
         self._params = params
@@ -40,6 +40,8 @@ class DiagRunWorker(QThread):
         self._loops = max(1, int(loops))
         self._stop_on_fail = bool(stop_on_fail)
         self._with_keygen = bool(with_keygen)
+        # 不同厂家的种子密钥算法库不同：空 = 内置默认路径
+        self._keygen_dll = (keygen_dll or "").strip() or None
         self._stop = threading.Event()
 
     # ── 控制 ──
@@ -72,7 +74,7 @@ class DiagRunWorker(QThread):
         keygen = None
         if self._with_keygen:
             try:
-                keygen = get_service()
+                keygen = get_service(self._keygen_dll)
                 avail, why = keygen.available()
                 if not avail:
                     self.log.emit(f"[提示] 密钥生成器不可用：{why}")
