@@ -308,3 +308,162 @@ def test_auto_runs_all_groups_in_order(monkeypatch, tmp_path):
         assert g2.steps[0].run_count == 1 and g2.steps[1].run_count == 1
     finally:
         w.stop(); w.deleteLater(); h.close()
+
+
+# ══════════════ 就地编辑参数列 ══════════════
+
+def test_inline_edit_writes_back(monkeypatch, tmp_path):
+    """双击参数列就地改：请求服务 / 附加数据 / 应答服务 / 延迟 直接落到步骤。"""
+    _silence_boxes(monkeypatch)
+    w = _make_widget(monkeypatch, tmp_path)
+    try:
+        _set_steps(w, [DiagStep(kind=KIND_NORMAL, func_id="E1", name="读VIN",
+                                sid=0x22, payload="F190", delay_ms=50)])
+        row = 0
+        c_sid, c_pay = dw._COL["请求服务(0x)"], dw._COL["附加数据"]
+        c_rsid, c_delay = dw._COL["应答服务(0x)"], dw._COL["延迟(ms)"]
+        for c in (c_sid, c_pay, c_rsid, c_delay):
+            flags = w._table.item(row, c).flags()
+            assert bool(flags & Qt.ItemFlag.ItemIsEditable), f"列 {c} 应可编辑"
+
+        w._table.item(row, c_sid).setText("2E")
+        s = w._current_group().steps[0]
+        assert s.sid == 0x2E, s.sid
+        # 应答服务随请求服务自动联动（sid + 0x40）
+        assert w._table.item(row, c_rsid).text() == "0x6E"
+
+        w._table.item(row, c_pay).setText("f190 00")
+        assert s.payload == "F1 90 00", s.payload
+        assert w._table.item(row, c_pay).text() == "F1 90 00"   # 规范化显示
+
+        w._table.item(row, c_rsid).setText("自动")
+        assert s.rsid == -1
+        assert w._table.item(row, c_rsid).text() == "0x6E"
+
+        w._table.item(row, c_delay).setText("250")
+        assert s.delay_ms == 250
+        assert w._table.item(row, c_delay).text() == "250"
+    finally:
+        w.deleteLater()
+
+
+def test_inline_edit_invalid_reverts(monkeypatch, tmp_path):
+    """非法输入不落地：单元格回退原值，并在日志里说明。"""
+    _silence_boxes(monkeypatch)
+    w = _make_widget(monkeypatch, tmp_path)
+    try:
+        _set_steps(w, [DiagStep(kind=KIND_NORMAL, func_id="E2", name="步骤",
+                                sid=0x22, payload="F190", delay_ms=100)])
+        row = 0
+        s = w._current_group().steps[0]
+
+        w._table.item(row, dw._COL["请求服务(0x)"]).setText("XYZ")
+        assert s.sid == 0x22
+        assert w._table.item(row, dw._COL["请求服务(0x)"]).text() == "0x22"
+
+        w._table.item(row, dw._COL["附加数据"]).setText("22F19")   # 奇数位
+        assert s.payload == "F190"
+        assert w._table.item(row, dw._COL["附加数据"]).text() == "F1 90"
+
+        w._table.item(row, dw._COL["延迟(ms)"]).setText("abc")
+        assert s.delay_ms == 100
+        assert w._table.item(row, dw._COL["延迟(ms)"]).text() == "100"
+        assert "不合法" in w._log.toPlainText()
+    finally:
+        w.deleteLater()
+
+
+def test_inline_edit_disabled_when_locked(monkeypatch, tmp_path):
+    """锁定后参数列不再带可编辑标志，双击也不进编辑。"""
+    _silence_boxes(monkeypatch)
+    w = _make_widget(monkeypatch, tmp_path)
+    try:
+        _set_steps(w, [DiagStep(kind=KIND_NORMAL, func_id="E3", name="步骤",
+                                sid=0x22, payload="F190")])
+        c_pay = dw._COL["附加数据"]
+        assert bool(w._table.item(0, c_pay).flags() & Qt.ItemFlag.ItemIsEditable)
+        w._lock_btn.setChecked(True)
+        assert not bool(w._table.item(0, c_pay).flags() & Qt.ItemFlag.ItemIsEditable)
+        w._on_cell_double_clicked(0, c_pay)      # 锁定态：只提示，不弹对话框
+        assert "已锁定" in w._log.toPlainText()
+        w._lock_btn.setChecked(False)
+        assert bool(w._table.item(0, c_pay).flags() & Qt.ItemFlag.ItemIsEditable)
+    finally:
+        w.deleteLater()
+
+
+def test_seedkey_rows_only_edit_delay(monkeypatch, tmp_path):
+    """种子密钥步骤的 27 请求由级别生成：只有延迟列可改。"""
+    _silence_boxes(monkeypatch)
+    w = _make_widget(monkeypatch, tmp_path)
+    try:
+        _set_steps(w, [DiagStep(kind=KIND_SEEDKEY, func_id="K1", name="解锁",
+                                sid=0x27, seed_level=1)])
+        for col, name in ((dw._COL["附加数据"], "附加数据"),
+                          (dw._COL["请求服务(0x)"], "请求服务(0x)")):
+            assert not bool(w._table.item(0, col).flags()
+                            & Qt.ItemFlag.ItemIsEditable), name
+        assert bool(w._table.item(0, dw._COL["延迟(ms)"]).flags()
+                    & Qt.ItemFlag.ItemIsEditable)
+    finally:
+        w.deleteLater()
+
+
+# ══════════════ 切换后保留上次结果 ══════════════
+
+def test_results_survive_group_switch(monkeypatch, tmp_path):
+    """跑完一轮后切分组再切回来，次数与结果列不能被清空。"""
+    _silence_boxes(monkeypatch)
+    h = _Harness()
+    w = _make_widget(monkeypatch, tmp_path)
+    try:
+        w.set_connection_manager(h.mgr)
+        w.set_connection("virtual", CHANNEL, 500000)
+        g1 = w._current_group()
+        g1.steps = [DiagStep(kind=KIND_NORMAL, func_id="R1", name="扩展会话",
+                             sid=0x10, payload="03")]
+        w._refresh_groups()
+        w._on_run()
+        assert _wait_worker(w)
+        assert w._table.item(0, 11).text() == "通过"
+
+        g2 = DiagGroup(name="第二组")
+        g2.steps = [DiagStep(kind=KIND_NORMAL, func_id="R2", name="TP",
+                             sid=0x3E, payload="00")]
+        w._config.groups = [g1, g2]
+        w._refresh_groups()
+        w._group_list.setCurrentRow(1)      # 切到第二组（未运行过）
+        assert w._table.item(0, 11).text() == ""
+        w._group_list.setCurrentRow(0)      # 切回第一组：结果还在
+        assert w._table.item(0, 11).text() == "通过"
+        assert w._table.item(0, 10).text() == "1"
+        assert "实际运行次数：1（成功 1 / 失败 0）" == w._count_label.text()
+
+        # 只有「清空结果」才真的清掉
+        w._clear_results()
+        assert w._table.item(0, 11).text() == ""
+        assert w._table.item(0, 10).text() == "0"
+    finally:
+        w.stop(); w.deleteLater(); h.close()
+
+
+def test_new_run_clears_previous_failure_of_same_group(monkeypatch, tmp_path):
+    """重新运行时本轮分组的结果先清空，避免上一轮的失败标记留在行上。"""
+    _silence_boxes(monkeypatch)
+    h = _Harness()
+    w = _make_widget(monkeypatch, tmp_path)
+    try:
+        w.set_connection_manager(h.mgr)
+        w.set_connection("virtual", CHANNEL, 500000)
+        _set_steps(w, [DiagStep(kind=KIND_NORMAL, func_id="F1", name="读序列号",
+                                sid=0x22, payload="F18C")])
+        w._on_run()
+        assert _wait_worker(w)
+        assert "NRC 0x31" in w._table.item(0, 11).text()
+
+        w._current_group().steps[0].payload = "F190"    # 改成能成功的
+        w._on_run()
+        assert _wait_worker(w)
+        assert w._table.item(0, 11).text() == "通过", w._table.item(0, 11).text()
+    finally:
+        w.stop(); w.deleteLater(); h.close()

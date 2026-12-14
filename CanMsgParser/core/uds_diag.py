@@ -383,6 +383,7 @@ class DiagSession:
         self._q = queue.Queue()
         self._attached = False
         self._log = log or (lambda s: None)
+        self._first_req_done = False
 
     # ── 生命周期 ──
 
@@ -551,10 +552,40 @@ class DiagSession:
         """发一次 UDS 请求并取回应答（自动处理 0x78 挂起）。
 
         返回 (resp_bytes, error, elapsed_ms)。
+
+        **首帧容错**：会话内第一个请求只要没拿到应答（纯超时、连续帧超时、
+        甚至发送阶段就抛错），就自动重发一次。原因见 ``_first_req_done``：
+        PEAK 等硬件在通道刚 Initialize 后第一帧可能发不出去，表现为「第一次
+        运行整条流程失败、再点一次就正常」。第二个及以后的请求不重试（那些
+        失败是真实故障，重试只会掩盖问题）；27 02 送密钥也不重试，避免被判
+        序列错误。
         """
         timeout = int(timeout_ms or self.p.p2_ms)
-        self._drain()
+        first = not self._first_req_done
+        self._first_req_done = True
+        allow_retry = first and not self._is_send_key(payload)
         t0 = time.monotonic()
+        try:
+            resp, err = self._request_once(req_id, resp_id, payload, timeout)
+        except DiagError as e:
+            if not allow_retry:
+                raise
+            self._log(f"[提示] 首个请求发送失败（{e}），自动重试一次")
+            resp, err = self._request_once(req_id, resp_id, payload, timeout)
+        if allow_retry and resp is None:
+            self._log("[提示] 首个请求未拿到应答"
+                      f"（{err or '超时'}；通道刚建链时首帧易丢失），自动重发一次")
+            resp, err = self._request_once(req_id, resp_id, payload, timeout)
+        return resp, err, (time.monotonic() - t0) * 1000
+
+    @staticmethod
+    def _is_send_key(payload: bytes) -> bool:
+        """27 (lv+1) 送密钥：重发会被 ECU 当序列错误，不做自动重发。"""
+        return len(payload) >= 2 and payload[0] == 0x27 and payload[1] == 0x02
+
+    def _request_once(self, req_id: int, resp_id: int, payload: bytes, timeout: int):
+        """单次「发 + 收」，不含首帧重发。"""
+        self._drain()
         self.send_payload(req_id, resp_id, payload)
         resp, err = self.recv_payload(req_id, resp_id, timeout)
         pending = 0
@@ -562,9 +593,9 @@ class DiagSession:
                and resp[0] == 0x7F and resp[2] == 0x78):
             pending += 1
             if pending > self.MAX_PENDING:
-                return resp, "ECU 连续返回 0x78 超过上限", (time.monotonic() - t0) * 1000
+                return resp, "ECU 连续返回 0x78 超过上限"
             resp, err = self.recv_payload(req_id, resp_id, int(self.p.p2_ext_ms))
-        return resp, err, (time.monotonic() - t0) * 1000
+        return resp, err
 
     # ── 地址解析 ──
 

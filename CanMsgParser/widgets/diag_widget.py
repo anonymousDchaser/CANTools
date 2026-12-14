@@ -56,6 +56,23 @@ _C_OK = QColor("#66bb6a")
 _C_FAIL = QColor("#ef5350")
 _C_MUTED = QColor("#9090a0")
 
+# 列名 → 列号（列顺序以 diag_strings.COLUMNS 为准，这里按名字取，不写死数字）
+_COL = {name: i for i, (name, _w) in enumerate(COLUMNS)}
+
+# 支持「双击就地修改」的参数列；其余列仍走编辑对话框
+_INLINE_COLS = tuple(_COL[n] for n in
+                     ("请求服务(0x)", "附加数据", "应答服务(0x)", "延迟(ms)"))
+
+
+def _parse_u8_hex(text: str) -> int:
+    """把用户输入的字节值解析成 0~0xFF（接受 22 / 0x22 / 2E）。"""
+    t = text.strip().lower().replace("0x", "").replace(" ", "")
+    if not t:
+        raise ValueError("不能为空")
+    if len(t) > 2 or any(c not in "0123456789abcdef" for c in t):
+        raise ValueError("需为 1~2 位十六进制（如 22）")
+    return int(t, 16)
+
 # 诊断专用补充样式：全局 QSS 未覆盖 QTableWidget / QPlainTextEdit
 _EXTRA_QSS = scale_qss("""
     QTableWidget {
@@ -602,6 +619,9 @@ class DiagWidget(QWidget):
         self._cur_group = 0
         self._uid_rows = {}          # uid -> 表格行号
         self._row_uids = []          # 行号 -> uid
+        # uid -> 上一次运行结果。放在页面对象里而不是表格单元格里：
+        # 切分组 / 锁解锁 / 换页签重建表格时结果不会跟着消失。
+        self._results = {}
         self._locked = False
         self._updating = False
         self._worker = None
@@ -934,6 +954,9 @@ class DiagWidget(QWidget):
     def _fill_row(self, row: int, s: DiagStep):
         def cell(text, color=None, tip=None):
             it = QTableWidgetItem(str(text))
+            # QTableWidgetItem 默认可编辑；表格统一「只读」，
+            # 只有明确列出的参数列再在下面放开（见 _inline_editable_cols）
+            it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
             if color is not None:
                 it.setForeground(color)
             if tip:
@@ -953,22 +976,61 @@ class DiagWidget(QWidget):
         self._table.setItem(row, 2, cell(s.name or "—"))
         self._table.setItem(row, 3, cell(s.func_id or "—", tip=s.func_id))
         self._table.setItem(row, 4, cell(s.addr_label()))
-        self._table.setItem(row, 5, cell(s.sid_text(), tip=s.summary()))
-        self._table.setItem(row, 6, cell(pay, tip=pay))
-        self._table.setItem(row, 7, cell(s.rsid_text()))
-        self._table.setItem(row, 8, cell(s.delay_ms))
+        editable = self._inline_editable_cols(s)
+        for col, text, tip in (
+            (_COL["请求服务(0x)"], s.sid_text(), s.summary()),
+            (_COL["附加数据"], pay, pay),
+            (_COL["应答服务(0x)"], s.rsid_text(), ""),
+            (_COL["延迟(ms)"], str(s.delay_ms), ""),
+        ):
+            it = cell(text, tip=tip)
+            if col in editable:
+                it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                            | Qt.ItemFlag.ItemIsEditable)
+                it.setToolTip((tip + "\n" if tip else "") + "双击可直接修改")
+            self._table.setItem(row, col, it)
         # 备注不再单列，挂到「属性」列悬浮提示上，信息不丢
-        self._table.setItem(row, 9, cell(s.attr or "",
+        self._table.setItem(row, _COL["属性"], cell(s.attr or "",
                                          tip=("备注：" + s.remark) if s.remark else ""))
-        self._table.setItem(row, 10, cell(s.run_count))
-        # 结果列由运行过程填写；重建时清空
-        self._table.setItem(row, 11, cell("", _C_MUTED))
+        self._table.setItem(row, _COL["次数"], cell(s.run_count))
+        self._table.setItem(row, _COL["结果"], self._result_cell(s.uid))
 
         if not s.enabled:
             for c in range(1, len(COLUMNS)):
                 item = self._table.item(row, c)
                 if item is not None:
                     item.setForeground(_C_MUTED)
+
+    def _result_cell(self, uid: str) -> QTableWidgetItem:
+        """「结果」列：有上次运行记录就复原，没有则留空。"""
+        rec = self._results.get(uid)
+        it = QTableWidgetItem("")
+        it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+        if not rec:
+            it.setForeground(_C_MUTED)
+            return it
+        if rec.get("ok"):
+            it.setText("通过")
+            it.setForeground(_C_OK)
+            it.setToolTip(f"耗时 {rec.get('elapsed_ms', 0):.1f} ms\n"
+                          f"收: {rec.get('resp_hex') or '<无>'}")
+        else:
+            it.setText(rec.get("note") or "失败")
+            it.setForeground(_C_FAIL)
+            it.setToolTip(f"耗时 {rec.get('elapsed_ms', 0):.1f} ms\n"
+                          f"发: {rec.get('req_hex') or ''}\n"
+                          f"收: {rec.get('resp_hex') or '<无>'}\n{rec.get('note', '')}")
+        return it
+
+    def _inline_editable_cols(self, s: DiagStep) -> set:
+        """哪些参数列可以就地改（锁定态一律不可）。"""
+        if self._locked:
+            return set()
+        if s.kind == KIND_SEEDKEY:
+            # 27 请求由种子级别自动生成，只有延迟可改
+            return {_COL["延迟(ms)"]}
+        return {_COL["请求服务(0x)"], _COL["附加数据"],
+                _COL["应答服务(0x)"], _COL["延迟(ms)"]}
 
     def _on_item_changed(self, item: QTableWidgetItem):
         if self._updating:
@@ -980,7 +1042,11 @@ class DiagWidget(QWidget):
         s = self._step_by_uid(uid)
         if s is None:
             return
-        if item.column() != 0:
+        col = item.column()
+        if col in _INLINE_COLS:
+            self._apply_inline_edit(row, col, item, s)
+            return
+        if col != 0:
             return
         checked = item.checkState() == Qt.CheckState.Checked
         if self._locked:
@@ -995,6 +1061,42 @@ class DiagWidget(QWidget):
             self._schedule_save()
             self._refresh_group_items_text()
 
+    def _apply_inline_edit(self, row: int, col: int,
+                           item: QTableWidgetItem, s: DiagStep):
+        """把「请求服务 / 附加数据 / 应答服务 / 延迟」列的就地修改写回步骤。
+
+        非法输入不落地：整行按模型原值重画，并在运行日志里说明原因。
+        """
+        name = COLUMNS[col][0]
+        text = item.text().strip()
+        try:
+            if col == _COL["请求服务(0x)"]:
+                s.sid = _parse_u8_hex(text)
+            elif col == _COL["附加数据"]:
+                s.payload = "" if text in ("", "—", "-") else format_hex(parse_hex(text))
+            elif col == _COL["应答服务(0x)"]:
+                s.rsid = -1 if text in ("", "—", "-", "自动", "auto", "AUTO") \
+                    else _parse_u8_hex(text)
+            elif col == _COL["延迟(ms)"]:
+                val = int(text)
+                if not 0 <= val <= 600000:
+                    raise ValueError("延迟需为 0~600000 毫秒")
+                s.delay_ms = val
+            else:
+                return
+        except ValueError as e:
+            self._append_log(f"[提示] {name} 输入不合法「{text}」：{e}（已还原原值）")
+            self._updating = True
+            self._fill_row(row, s)
+            self._updating = False
+            return
+        # 重新画这一行：规范化十六进制写法，并让「应答服务」随「请求服务」联动
+        self._updating = True
+        self._fill_row(row, s)
+        self._updating = False
+        self._append_log(f"[修改] 步骤「{s.name or s.func_id or s.uid}」{name} → {text or '空'}")
+        self._schedule_save()
+
     def _refresh_group_items_text(self):
         """分组列表上的「N 步」随使能变化更新（不重建表格，避免打断选中）。"""
         row = self._cur_group
@@ -1006,11 +1108,16 @@ class DiagWidget(QWidget):
         self._group_list.item(row).setText(f"{row + 1}. {g.name}（{n} 步）")
         self._updating = False
 
-    def _on_cell_double_clicked(self, row: int, _col: int):
+    def _on_cell_double_clicked(self, row: int, col: int):
         if self._locked:
             self._append_log("[提示] 编辑器已锁定，解锁后才能编辑步骤")
             return
-        self._edit_step(row)
+        item = self._table.item(row, col)
+        if (col in _INLINE_COLS and item is not None
+                and bool(item.flags() & Qt.ItemFlag.ItemIsEditable)):
+            self._table.editItem(item)      # 参数列：直接就地改
+            return
+        self._edit_step(row)                # 其它列：开完整编辑对话框
 
     def _step_by_uid(self, uid: str):
         for g in self._config.groups:
@@ -1098,6 +1205,7 @@ class DiagWidget(QWidget):
         for b in (self._s_add, self._s_edit, self._s_del, self._s_up, self._s_down,
                   self._g_add, self._g_ren, self._g_del, self._params_btn):
             b.setEnabled(not self._locked)
+        self._refresh_table()    # 就地编辑标志随锁定状态变化
         self._append_log("[锁定] 编辑器已锁定，流程不可修改" if self._locked
                          else "[解锁] 编辑器可编辑")
 
@@ -1169,6 +1277,12 @@ class DiagWidget(QWidget):
             QMessageBox.warning(self, "连接失败", err or "无法连接 CAN 设备")
             return
 
+        # 新一轮开始：只清本次要跑的分组旧结果，其它分组的历史结果留着
+        for g in groups:
+            for st in g.steps:
+                self._results.pop(st.uid, None)
+        self._refresh_table()
+
         # 快照：运行期间用户改表格不影响本轮
         from core.uds_diag import DiagGroup as _G
         snap = [_G.from_dict(g.to_dict()) for g in groups]
@@ -1213,6 +1327,11 @@ class DiagWidget(QWidget):
         step = self._step_by_uid(uid)
         if step is not None:
             step.run_count += 1
+        self._results[uid] = {
+            "ok": bool(res.ok), "note": res.note,
+            "elapsed_ms": res.elapsed_ms,
+            "req_hex": res.req_hex, "resp_hex": res.resp_hex,
+        }
         self._counts["total"] += 1
         if res.ok:
             self._counts["ok"] += 1
@@ -1253,6 +1372,7 @@ class DiagWidget(QWidget):
 
     def _clear_results(self):
         self._counts = {"total": 0, "ok": 0, "fail": 0}
+        self._results.clear()
         for g in self._config.groups:
             for s in g.steps:
                 s.run_count = 0

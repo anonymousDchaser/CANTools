@@ -11,6 +11,8 @@
 - 用户忘了在「连接状态」页点连接，各页点击动作时通过 ensure_connected
   自动连接设备再执行相应动作。
 """
+import time
+
 from PyQt6.QtCore import QObject, pyqtSignal, QThread
 
 import can
@@ -39,7 +41,6 @@ class _CanReadDispatcher(QThread):
         self._cbs = cbs
 
     def run(self):
-        self._running = True
         while self._running:
             try:
                 msg = self._bus.recv(timeout=0.05)
@@ -68,6 +69,7 @@ class CanConnectionManager(QObject):
         self._config = None  # {"interface_type","channel","bitrate"}
         self._dispatcher = None
         self._listeners = []  # list[callable(can.Message)]
+        self._opened_at = 0.0  # 总线打开时刻（monotonic），用于判定「刚建链」
 
     # ── 状态查询 ──
     @property
@@ -76,6 +78,17 @@ class CanConnectionManager(QObject):
 
     def get_bus(self):
         return self._bus
+
+    def seconds_since_open(self) -> float:
+        """总线打开至今的秒数；未连接时返回 inf。
+
+        用途：诊断会话据此判断「通道是不是刚建好」——PEAK 等硬件在
+        Initialize 之后的第一帧有可能发不出去（实测表现为首个请求 P2 超时、
+        重发即成功），冷启动时需要额外的容错。
+        """
+        if self._bus is None or not self._opened_at:
+            return float("inf")
+        return time.monotonic() - self._opened_at
 
     def get_config(self) -> dict | None:
         """返回当前连接配置（只读副本），供功能页自动连接时对齐参数。"""
@@ -130,6 +143,7 @@ class CanConnectionManager(QObject):
         if bus is None:
             return None, err
         self._bus = bus
+        self._opened_at = time.monotonic()
         self._config = {"interface_type": interface_type,
                         "channel": channel, "bitrate": bitrate,
                         "fd": fd, "data_bitrate": data_bitrate}
@@ -170,6 +184,7 @@ class CanConnectionManager(QObject):
                 pass
             self._bus = None
             self._config = None
+            self._opened_at = 0.0
             self.state_changed.emit(False, "")
 
     # ── 收帧监听（监控页 / 报文页）──
@@ -190,9 +205,17 @@ class CanConnectionManager(QObject):
             self._stop_dispatcher()
 
     def _ensure_dispatcher(self):
+        # 线程若已异常退出（recv 抛错、总线被关），旧实例还留着但不再收帧，
+        # 必须重建，否则监听者永远收不到数据。
+        if self._dispatcher is not None and not self._dispatcher.isRunning():
+            self._dispatcher = None
         if self._dispatcher is None and self._bus is not None:
             self._dispatcher = _CanReadDispatcher(self._bus)
             self._dispatcher.set_callbacks(self._listeners)
+            # 运行标志必须在 start() 之前置位：反过来的话，若 start 后立刻
+            # 走到 _stop_dispatcher（极短的流程），线程刚起来又会把标志改回
+            # True 继续 recv，变成「没人管的僵尸收帧线程」。
+            self._dispatcher._running = True
             self._dispatcher.start()
 
     def _stop_dispatcher(self):

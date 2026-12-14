@@ -376,3 +376,82 @@ def test_parse_hex_lenient():
         assert "偶数" in str(e)
     else:
         raise AssertionError("奇数位数应报错")
+
+
+# ═══════════════ 首帧容错（「第一次运行失败、再点一次就成功」）═══════════════
+
+class _DropFirstBus:
+    """包一层总线：前 N 次 send 直接丢弃，模拟通道刚建链时首帧发不出去。"""
+
+    def __init__(self, bus, times=1):
+        self._bus = bus
+        self._left = times
+        self.dropped = 0
+
+    def send(self, msg, *a, **k):
+        if self._left > 0:
+            self._left -= 1
+            self.dropped += 1
+            return None
+        return self._bus.send(msg, *a, **k)
+
+    def recv(self, *a, **k):
+        return self._bus.recv(*a, **k)
+
+    def shutdown(self):
+        pass
+
+
+def test_first_request_lost_is_retried_once():
+    """会话内首个请求无任何应答时自动重发一次（实车首帧丢失的兜底）。"""
+    h = _Harness()
+    orig = h.mgr._bus
+    logs = []
+    h.session._log = logs.append
+    try:
+        h.mgr._bus = _DropFirstBus(orig)          # 第一次发送被丢掉
+        r = h.run(_step(sid=0x10, payload="03"))
+        assert h.mgr._bus.dropped == 1
+        assert r.ok, r.note                        # 重发后拿到 50 03
+        assert r.resp_hex.startswith("50 03"), r.resp_hex
+        assert any("自动重发一次" in t for t in logs), logs
+        # 耗时里包含被打掉的那一轮等待
+        assert r.elapsed_ms >= 350, r.elapsed_ms
+    finally:
+        h.mgr._bus = orig
+        h.close()
+
+
+def test_later_request_timeout_not_retried():
+    """只对会话内第一个请求重发；后续步骤超时不再重发（避免掩盖真故障）。"""
+    h = _Harness()
+    orig = h.mgr._bus
+    logs = []
+    h.session._log = logs.append
+    try:
+        ok = h.run(_step(sid=0x10, payload="03"))
+        assert ok.ok, ok.note
+        h.mgr._bus = _DropFirstBus(orig)          # 第二个请求丢掉
+        r = h.run(_step(sid=0x22, payload="F190"))
+        assert not r.ok
+        assert "超时" in r.note, r.note
+        assert not any("自动重发一次" in t for t in logs), logs
+    finally:
+        h.mgr._bus = orig
+        h.close()
+
+
+def test_send_key_is_never_auto_retried():
+    """27 02 送密钥不重发：重发会被 ECU 当序列错误，宁可报失败。"""
+    h = _Harness()
+    orig = h.mgr._bus
+    try:
+        h.mgr._bus = _DropFirstBus(orig)
+        r = h.run(_step(kind=KIND_RAW, payload="27 02 11 22 33 44"))
+        assert not r.ok
+        assert "超时" in r.note, r.note
+        # 丢帧的那次没有真正到达 ECU
+        assert h.mgr._bus.dropped == 1
+    finally:
+        h.mgr._bus = orig
+        h.close()
